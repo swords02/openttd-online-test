@@ -1,10 +1,11 @@
-/* Runtime configuration. Copy to the web root as multiplayer-config.js.
- * address is an OpenTTD identifier, NOT the WebSocket endpoint.
- * Each identifier must map to an approved gateway route. No DNS lookup is
- * performed in the browser: Emscripten uses synthetic socket addresses.
+/* Upload this file beside openttd.js on your WASM website.
+ * Replace servers.openttdonline.com with your VPS gateway's real DNS name.
+ * game1.local etc. are logical keys; they require no public DNS records.
  */
 window.OPENTTD_MULTIPLAYER = {
   servers: [
-    { name: 'Hosted OpenTTD 15.3', address: 'game.local:3979', websocket: 'wss://YOUR-GATEWAY-DOMAIN.invalid/game/main' }
+    { name: 'OpenTTD World 1', address: 'game1.local:3979', websocket: 'wss://servers.openttdonline.com/game/1' },
+    { name: 'OpenTTD World 2', address: 'game2.local:3979', websocket: 'wss://servers.openttdonline.com/game/2' },
+    { name: 'OpenTTD World 3', address: 'game3.local:3979', websocket: 'wss://servers.openttdonline.com/game/3' }
   ]
 };
