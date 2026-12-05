@@ -525,21 +525,6 @@
     }
 
 
-    // Recover legacy native backups only into missing paths, after v2 owns storage.
-    // Explicit Restore Backup keeps its existing replacement behavior.
-    (function () {
-      const previous = Module.onRuntimeInitialized;
-      Module.onRuntimeInitialized = async function () {
-        if (typeof previous === 'function') previous();
-        try {
-          await ensureIDBMounted();
-          const handler = nativeRestoreHandler();
-          if (handler) handler.postMessage({ action: 'request', silent: true });
-        } catch (error) {
-          alert('Legacy save migration could not access player storage. Keep your data and retry.');
-        }
-      };
-    })();
     document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('btnBackupNow')?.addEventListener('click', () => backupNow({silent:false}));
       document.getElementById('btnRestoreBackup')?.addEventListener('click', requestRestoreFromApp);
@@ -689,6 +674,22 @@
     };
     Module.onWarningFs=_onWarningFsImpl;
     Module.onRuntimeInitialized=()=>showGameUI();
+    // Recover legacy native backups only into missing paths, after v2 owns storage.
+    // Explicit Restore Backup keeps its existing replacement behavior.
+    (function () {
+      const previous = Module.onRuntimeInitialized;
+      Module.onRuntimeInitialized = async function () {
+        if (typeof previous === 'function') previous();
+        try {
+          await ensureIDBMounted();
+          const handler = nativeRestoreHandler();
+          if (handler) handler.postMessage({ action: 'request', silent: true });
+        } catch (error) {
+          alert('Legacy save migration could not access player storage. Keep your data and retry.');
+        }
+      };
+    })();
+
     Module.postRun.push(showGameUI);
     Module.locateFile=p=>/(^|\/)openttd\.(wasm|data)$/.test(p)?p+'?v=audio-fab9079f0e13':p;
     window.onerror=()=>Module.onAbort();
