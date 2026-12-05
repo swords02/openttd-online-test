@@ -12,7 +12,7 @@
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OpenTTD Online</title>
+<title>OpenTTD</title>
       
   <!-- Primary SEO Meta Tags -->
   <meta name="title" content="Play OpenTTD 15.3 - In Game" />
@@ -222,6 +222,8 @@
 
   <!-- Toolbar -->
   <div id="toolbar">
+    <button type="button" id="btnBackupNow">Backup Now</button>
+    <button type="button" id="btnRestoreBackup">Restore Backup</button>
     <button type="button" onclick="exportSave()">Export Save</button>
     <button type="button" onclick="importSave()">Import Save</button>
     <button type="button" onclick="exportScenario()">Export Scenario</button>
@@ -249,7 +251,7 @@
     </div>
   </div>
 
-  <img id="logo" src="overgrown.png" alt="Overgrown logo">
+  <img id="logo" src="overgrown.png" alt="Overgrown logo" onerror="this.style.display='none'">
   <div id="filesystem">Saving files…</div>
 
   <div id="filePickerModal" role="dialog" aria-modal="true" aria-labelledby="filePickerTitle">
@@ -352,6 +354,196 @@
     function persistToIDB() {
       return window.openttdPersist ? window.openttdPersist() : Promise.resolve();
     }
+
+    function isInBackupScope(path){
+      if (typeof path !== 'string' || path.split('/').some(part => part === '..' || part === '.')) return false;
+      if (path === LIVE_ROOT + '/openttd.cfg') return true;
+      if (path.startsWith(SAVE_DIR)) return true;
+      if (path.startsWith(SCEN_DIR)) return true;
+      if (path.startsWith(HEIGHT_DIR)) return true;
+      return false;
+    }
+
+    function toBase64(u8){
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < u8.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+      }
+      return btoa(bin);
+    }
+    function fromBase64(b64){
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function listFilesRecursive(dir){
+      const out = [];
+      const names = readdirSafe(dir);
+      for (const name of names){
+        const full = dir.replace(/\/+$/,'') + '/' + name;
+        try{
+          const st = FS.stat(full);
+          if (st.mode && (st.mode & 0x4000)) out.push(...listFilesRecursive(full));
+          else out.push(full);
+        }catch(_) {}
+      }
+      return out;
+    }
+
+    function takeMostRecent(paths, maxN){
+      const withTimes = [];
+      for (const p of paths){
+        try{
+          const st = FS.stat(p);
+          withTimes.push({ p, t: st && st.mtime ? st.mtime : 0 });
+        }catch(_) {}
+      }
+      withTimes.sort((a,b)=> (b.t||0) - (a.t||0));
+      return withTimes.slice(0, maxN).map(x=>x.p);
+    }
+
+    function collectBackupPayload(){
+      mkdirp(LIVE_ROOT);
+
+      const files = [];
+      const candidates = new Set();
+
+      candidates.add(LIVE_ROOT + '/openttd.cfg');
+
+      if (exists(SAVE_DIR))   listFilesRecursive(SAVE_DIR).forEach(p=>candidates.add(p));
+      if (exists(SCEN_DIR))   listFilesRecursive(SCEN_DIR).forEach(p=>candidates.add(p));
+      if (exists(HEIGHT_DIR)) listFilesRecursive(HEIGHT_DIR).forEach(p=>candidates.add(p));
+
+      const cfg = [LIVE_ROOT + '/openttd.cfg'].filter(p=>exists(p));
+      const saves   = takeMostRecent([...candidates].filter(p=>p.startsWith(SAVE_DIR)), 5);
+      const scens   = takeMostRecent([...candidates].filter(p=>p.startsWith(SCEN_DIR) && p.toLowerCase().endsWith('.scn')), 5);
+      const heights = takeMostRecent([...candidates].filter(p=>p.startsWith(HEIGHT_DIR)), 5);
+
+      const finalList = [...cfg, ...saves, ...scens, ...heights];
+
+      for (const path of finalList){
+        if (!isInBackupScope(path)) continue;
+        try{
+          const data = FS.readFile(path);
+          files.push({ path, b64: toBase64(data) });
+        }catch(_) {}
+      }
+
+      return { v: 1, ts: Date.now(), files };
+    }
+
+    function nativeBackupHandler(){
+      return window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.otBackup;
+    }
+    function nativeRestoreHandler(){
+      return window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.otRestore;
+    }
+
+    async function backupNow(opts={ silent:false }){
+      try{
+        if (typeof FS === 'undefined') return;
+
+        await ensureIDBMounted();
+        await persistToIDB();
+
+        const payload = collectBackupPayload();
+
+        const h = nativeBackupHandler();
+        if (h && h.postMessage) {
+          h.postMessage(payload);
+          if (!opts.silent) window.__toast && window.__toast('Backing up…');
+          return;
+        }
+
+        const json = JSON.stringify(payload);
+        const url = URL.createObjectURL(new Blob([json],{type:'application/json'}));
+        const a=document.createElement('a');
+        a.href=url; a.download='openttd-backup.json';
+        document.body.appendChild(a); a.click();
+        setTimeout(()=>{ URL.revokeObjectURL(url); try{document.body.removeChild(a);}catch(_){ } }, 0);
+        if (!opts.silent) window.__toast && window.__toast('Backup downloaded');
+      }catch(e){
+        if (!opts.silent) alert('Backup failed: ' + (e && e.message ? e.message : e));
+      }
+    }
+
+    async function applyBackupPayload(payload, { missingOnly = false } = {}){
+      if (!payload || !payload.files) throw new Error('Invalid backup');
+      await ensureIDBMounted();
+      if (typeof FS === 'undefined') return;
+
+      mkdirp(LIVE_ROOT);
+      mkdirp(SAVE_DIR);
+      mkdirp(SCEN_DIR);
+      mkdirp(HEIGHT_DIR);
+
+      let restored = 0;
+      for (const f of payload.files){
+        if (!f || typeof f.path !== 'string' || typeof f.b64 !== 'string') throw new Error('Invalid backup file');
+        if (!isInBackupScope(f.path)) continue;
+        if (missingOnly && exists(f.path)) continue;
+
+        try{
+          const bytes = fromBase64(f.b64);
+          mkdirp(f.path.substring(0, f.path.lastIndexOf('/')));
+          FS.writeFile(f.path, bytes);
+          restored++;
+        }catch(error) { throw new Error('Could not restore backup file'); }
+      }
+
+      await persistToIDB();
+      return restored;
+    }
+
+    window.__applyBackupFromNative = async function(payload, options = {}){
+      try{
+        const restored = await applyBackupPayload(payload, options);
+        if (options.missingOnly && restored === 0) return;
+        window.__toast && window.__toast('Backup restored', 1800);
+        try { sessionStorage.setItem('__ot_silent_restore_done', '1'); } catch(_) {}
+        setTimeout(()=>location.reload(), 350);
+      }catch(e){
+        alert('Restore failed: ' + (e && e.message ? e.message : e));
+      }
+    };
+
+    window.__backupSucceededToast = function(){
+      window.__toast && window.__toast('Backup succeeded', 1600);
+    };
+
+    function requestRestoreFromApp(){
+      const h = nativeRestoreHandler();
+      if (h && h.postMessage) {
+        h.postMessage({ action:'request', silent:false });
+        window.__toast && window.__toast('Restoring…');
+      } else {
+        alert('Restore is only available inside the iOS app build.');
+      }
+    }
+
+
+    // Recover legacy native backups only into missing paths, after v2 owns storage.
+    // Explicit Restore Backup keeps its existing replacement behavior.
+    (function () {
+      const previous = Module.onRuntimeInitialized;
+      Module.onRuntimeInitialized = async function () {
+        if (typeof previous === 'function') previous();
+        try {
+          await ensureIDBMounted();
+          const handler = nativeRestoreHandler();
+          if (handler) handler.postMessage({ action: 'request', silent: true });
+        } catch (error) {
+          alert('Legacy save migration could not access player storage. Keep your data and retry.');
+        }
+      };
+    })();
+    document.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('btnBackupNow')?.addEventListener('click', () => backupNow({silent:false}));
+      document.getElementById('btnRestoreBackup')?.addEventListener('click', requestRestoreFromApp);
+    });
 
     function newestByMtime(dir, exts){
       try{
